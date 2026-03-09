@@ -1,5 +1,7 @@
 {
-  "src": [
-    "pages/Index"
-  ]
+    "src": [
+        "pages/Index",
+        "pages/CanvasDrawPage",
+        "pages/DrawingApiPage"
+    ]
 }

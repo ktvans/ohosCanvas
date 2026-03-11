@@ -1,4 +1,5 @@
 import { router } from '@kit.ArkUI';
+import { PointPredictor } from '@kit.Penkit';
 
 /** 保存每一笔的路径点 */
 interface PathPoint {
@@ -9,6 +10,7 @@ interface PathPoint {
 /** 一条完整的笔画 */
 interface StrokePath {
   points: PathPoint[];
+  predictedPoints: PathPoint[]; // 报点预测点
   color: string;
   lineWidth: number;
 }
@@ -28,7 +30,7 @@ struct CanvasDrawPage {
   @State isDrawing: boolean = false;
   // 已完成的笔画
   private strokes: StrokePath[] = [];
-  // 当前正在绘制的笔画
+  // 当前正在绘制的笔画（仅用于撤销时回放）
   private currentStroke: StrokePath | null = null;
   // 是否已绘制花瓣
   @State petalDrawn: boolean = false;
@@ -41,16 +43,30 @@ struct CanvasDrawPage {
   ];
   // 可选线宽列表
   private lineWidths: number[] = [1, 2, 3, 5, 8];
-  // 花瓣相关参数
+  // 花瓣数量
   @State petalCount: number = 6;
-  @State animProgress: number = 0;
-  private animTimerId: number = -1;
-
-  aboutToDisappear() {
-    if (this.animTimerId !== -1) {
-      clearInterval(this.animTimerId);
-    }
-  }
+  // ★ 报点预测器
+  private pointPredictor: PointPredictor = new PointPredictor();
+  // 是否有活跃的预测线段
+  private hasPrediction: boolean = false;
+  // ★ 报点预测开关
+  @State predictionEnabled: boolean = true;
+  // ★ 调试点显示开关
+  @State showDebugPoints: boolean = false;
+  // ★ 调试点颜色
+  @State actualPointColor: string = '#2ECC71';    // 原始点默认绿色
+  @State predictedPointColor: string = '#E74C3C'; // 预测点默认红色
+  // 调试点大小
+  private debugDotRadius: number = 3;
+  // ★ 调试点过滤模式: 'all' | 'actual' | 'predicted'
+  @State debugPointMode: string = 'all';
+  // ★ 笔画平滑开关
+  @State smoothEnabled: boolean = true;
+  // ★ 帧率统计
+  private touchTimestamps: number[] = [];
+  @State strokeFpsInfo: string = '';
+  // ★ 渲染模式：'actual' 用原始点重绘，'predicted' 用预测点重绘
+  @State renderMode: string = 'actual';
 
   /** 绘制花瓣图案 */
   private drawPetals() {
@@ -60,14 +76,12 @@ struct CanvasDrawPage {
     const petalLength = Math.min(this.canvasWidth, this.canvasHeight) * 0.22;
     const petalWidth = petalLength * 0.4;
 
-    // 花瓣颜色
     const petalColors: string[] = [
       '#FF6B6B', '#FF8E8E', '#FFB4B4',
       '#FF5252', '#FF7979', '#FFA0A0',
       '#FF4081', '#FF80AB', '#FFB2D1'
     ];
 
-    // 绘制每片花瓣
     for (let i = 0; i < this.petalCount; i++) {
       const angle = (i * 2 * Math.PI) / this.petalCount;
       const color = petalColors[i % petalColors.length];
@@ -76,7 +90,6 @@ struct CanvasDrawPage {
       ctx.translate(cx, cy);
       ctx.rotate(angle);
 
-      // 使用贝塞尔曲线绘制花瓣形状
       let path = new Path2D();
       path.moveTo(0, 0);
       path.bezierCurveTo(
@@ -90,7 +103,6 @@ struct CanvasDrawPage {
         0, 0
       );
 
-      // 填充花瓣（渐变效果）
       let gradient = ctx.createLinearGradient(0, 0, 0, -petalLength);
       gradient.addColorStop(0, color);
       gradient.addColorStop(0.6, this.adjustAlpha(color, 0.8));
@@ -98,12 +110,11 @@ struct CanvasDrawPage {
       ctx.fillStyle = gradient;
       ctx.fill(path);
 
-      // 花瓣描边
       ctx.strokeStyle = this.adjustAlpha(color, 0.6);
       ctx.lineWidth = 1.5;
       ctx.stroke(path);
 
-      // 花瓣中线（叶脉效果）
+      // 叶脉
       ctx.beginPath();
       ctx.moveTo(0, -petalLength * 0.1);
       ctx.lineTo(0, -petalLength * 0.85);
@@ -114,7 +125,7 @@ struct CanvasDrawPage {
       ctx.restore();
     }
 
-    // 绘制花心
+    // 花心
     let centerGradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, petalLength * 0.22);
     centerGradient.addColorStop(0, '#FFD700');
     centerGradient.addColorStop(0.5, '#FFA500');
@@ -123,13 +134,10 @@ struct CanvasDrawPage {
     ctx.beginPath();
     ctx.arc(cx, cy, petalLength * 0.18, 0, Math.PI * 2);
     ctx.fill();
-
-    // 花心描边
     ctx.strokeStyle = 'rgba(200, 120, 0, 0.5)';
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
-    // 花心点缀
     for (let i = 0; i < 8; i++) {
       const dotAngle = (i * 2 * Math.PI) / 8;
       const dotRadius = petalLength * 0.1;
@@ -141,7 +149,7 @@ struct CanvasDrawPage {
       ctx.fill();
     }
 
-    // 绘制茎
+    // 茎
     ctx.beginPath();
     ctx.moveTo(cx, cy + petalLength * 0.18);
     ctx.bezierCurveTo(
@@ -154,12 +162,10 @@ struct CanvasDrawPage {
     ctx.lineCap = 'round';
     ctx.stroke();
 
-    // 绘制叶子
     this.drawLeaf(ctx, cx - 8, cy + petalLength * 0.9, -0.6, petalLength * 0.3);
     this.drawLeaf(ctx, cx + 12, cy + petalLength * 1.1, 0.5, petalLength * 0.25);
   }
 
-  /** 绘制叶子 */
   private drawLeaf(ctx: CanvasRenderingContext2D, x: number, y: number, angle: number, size: number) {
     ctx.save();
     ctx.translate(x, y);
@@ -167,16 +173,8 @@ struct CanvasDrawPage {
 
     let leafPath = new Path2D();
     leafPath.moveTo(0, 0);
-    leafPath.bezierCurveTo(
-      size * 0.4, -size * 0.2,
-      size * 0.8, -size * 0.1,
-      size, 0
-    );
-    leafPath.bezierCurveTo(
-      size * 0.8, size * 0.1,
-      size * 0.4, size * 0.2,
-      0, 0
-    );
+    leafPath.bezierCurveTo(size * 0.4, -size * 0.2, size * 0.8, -size * 0.1, size, 0);
+    leafPath.bezierCurveTo(size * 0.8, size * 0.1, size * 0.4, size * 0.2, 0, 0);
 
     let leafGradient = ctx.createLinearGradient(0, 0, size, 0);
     leafGradient.addColorStop(0, '#228B22');
@@ -184,7 +182,6 @@ struct CanvasDrawPage {
     ctx.fillStyle = leafGradient;
     ctx.fill(leafPath);
 
-    // 叶脉
     ctx.beginPath();
     ctx.moveTo(0, 0);
     ctx.lineTo(size * 0.9, 0);
@@ -195,9 +192,7 @@ struct CanvasDrawPage {
     ctx.restore();
   }
 
-  /** 调整颜色透明度 */
   private adjustAlpha(color: string, alpha: number): string {
-    // 简单的 hex 转 rgba
     if (color.startsWith('#') && color.length === 7) {
       const r = parseInt(color.slice(1, 3), 16);
       const g = parseInt(color.slice(3, 5), 16);
@@ -207,33 +202,29 @@ struct CanvasDrawPage {
     return color;
   }
 
-  /** 重绘所有内容 */
-  private redrawAll() {
+  /** 全量重绘（仅在撤销/清除/花瓣操作时调用） */
+  private fullRedraw() {
     const ctx = this.context;
-
-    // 清除画布
     ctx.clearRect(0, 0, this.canvasWidth, this.canvasHeight);
-
-    // 绘制背景网格
     this.drawGrid();
 
-    // 如果已绘制花瓣则先绘制
     if (this.petalDrawn) {
       this.drawPetals();
     }
 
-    // 重绘所有笔画
+    // 重绘所有已保存的笔画
     for (const stroke of this.strokes) {
-      this.drawStroke(stroke);
+      this.drawStrokeFull(stroke);
     }
 
-    // 绘制当前笔画
-    if (this.currentStroke !== null) {
-      this.drawStroke(this.currentStroke);
+    // ★ 重绘所有调试点
+    if (this.showDebugPoints) {
+      for (const stroke of this.strokes) {
+        this.drawDebugDotsForStroke(stroke);
+      }
     }
   }
 
-  /** 绘制背景网格 */
   private drawGrid() {
     const ctx = this.context;
     const step = 30;
@@ -246,7 +237,6 @@ struct CanvasDrawPage {
       ctx.lineTo(x, this.canvasHeight);
       ctx.stroke();
     }
-
     for (let y = 0; y <= this.canvasHeight; y += step) {
       ctx.beginPath();
       ctx.moveTo(0, y);
@@ -255,24 +245,32 @@ struct CanvasDrawPage {
     }
   }
 
-  /** 绘制一条笔画 */
-  private drawStroke(stroke: StrokePath) {
-    if (stroke.points.length < 2) {
+  /** 完整绘制一条笔画（用于全量重绘） */
+  private drawStrokeFull(stroke: StrokePath) {
+    // ★ 根据渲染模式选择用哪组点
+    const usePoints = (this.renderMode === 'predicted' && stroke.predictedPoints.length > 1)
+      ? stroke.predictedPoints : stroke.points;
+
+    if (usePoints.length < 2) {
       return;
     }
     const ctx = this.context;
     ctx.beginPath();
-    ctx.moveTo(stroke.points[0].x, stroke.points[0].y);
+    ctx.moveTo(usePoints[0].x, usePoints[0].y);
 
-    // 使用二次贝塞尔曲线平滑
-    for (let i = 1; i < stroke.points.length - 1; i++) {
-      const midX = (stroke.points[i].x + stroke.points[i + 1].x) / 2;
-      const midY = (stroke.points[i].y + stroke.points[i + 1].y) / 2;
-      ctx.quadraticCurveTo(stroke.points[i].x, stroke.points[i].y, midX, midY);
+    if (this.smoothEnabled && usePoints.length > 2) {
+      for (let i = 1; i < usePoints.length - 1; i++) {
+        const midX = (usePoints[i].x + usePoints[i + 1].x) / 2;
+        const midY = (usePoints[i].y + usePoints[i + 1].y) / 2;
+        ctx.quadraticCurveTo(usePoints[i].x, usePoints[i].y, midX, midY);
+      }
+    } else {
+      for (let i = 1; i < usePoints.length; i++) {
+        ctx.lineTo(usePoints[i].x, usePoints[i].y);
+      }
     }
 
-    // 最后一个点
-    const last = stroke.points[stroke.points.length - 1];
+    const last = usePoints[usePoints.length - 1];
     ctx.lineTo(last.x, last.y);
 
     ctx.strokeStyle = stroke.color;
@@ -280,6 +278,38 @@ struct CanvasDrawPage {
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.stroke();
+  }
+
+  /** 增量绘制：只画最新的一小段线，不清除画布 */
+  private drawIncrementalSegment(x: number, y: number) {
+    const ctx = this.context;
+    ctx.lineTo(x, y);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+  }
+
+  /** 绘制单个调试点 */
+  private drawDebugDot(x: number, y: number, color: string) {
+    const ctx = this.context;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y, this.debugDotRadius, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  /** 绘制一条笔画的调试点（根据过滤模式） */
+  private drawDebugDotsForStroke(stroke: StrokePath) {
+    if (this.debugPointMode === 'all' || this.debugPointMode === 'actual') {
+      for (const pt of stroke.points) {
+        this.drawDebugDot(pt.x, pt.y, this.actualPointColor);
+      }
+    }
+    if (this.debugPointMode === 'all' || this.debugPointMode === 'predicted') {
+      for (const pt of stroke.predictedPoints) {
+        this.drawDebugDot(pt.x, pt.y, this.predictedPointColor);
+      }
+    }
   }
 
   build() {
@@ -306,7 +336,7 @@ struct CanvasDrawPage {
             this.strokes = [];
             this.currentStroke = null;
             this.petalDrawn = false;
-            this.redrawAll();
+            this.fullRedraw();
           })
           .padding({ left: 16, right: 4 })
       }
@@ -317,13 +347,26 @@ struct CanvasDrawPage {
         colors: [['#6366F1', 0.0], ['#8B5CF6', 1.0]]
       })
 
+      // ★ 帧率信息栏
+      if (this.strokeFpsInfo.length > 0) {
+        Row() {
+          Text(this.strokeFpsInfo)
+            .fontSize(12)
+            .fontColor('#FFFFFF')
+            .fontWeight(FontWeight.Medium)
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 6, bottom: 6 })
+        .backgroundColor('#374151')
+      }
+
       // 画布区域
       Canvas(this.context)
         .width('100%')
         .layoutWeight(1)
         .backgroundColor('#FAFBFE')
+        .monopolizeEvents(true)
         .onReady(() => {
-          // 画布准备好后获取尺寸并绘制
           this.canvasWidth = this.context.width;
           this.canvasHeight = this.context.height;
           this.drawGrid();
@@ -333,23 +376,77 @@ struct CanvasDrawPage {
             return;
           }
           const touch = event.touches[0];
+
           if (event.type === TouchType.Down) {
             this.isDrawing = true;
+            this.touchTimestamps = [Date.now()];
             this.currentStroke = {
               points: [{ x: touch.x, y: touch.y }],
+              predictedPoints: [],
               color: this.strokeColor,
               lineWidth: this.lineWidth
             };
+            // 设置画笔属性并开始新路径
+            const ctx = this.context;
+            ctx.strokeStyle = this.strokeColor;
+            ctx.lineWidth = this.lineWidth;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.beginPath();
+            ctx.moveTo(touch.x, touch.y);
+
           } else if (event.type === TouchType.Move && this.isDrawing && this.currentStroke !== null) {
+            this.touchTimestamps.push(Date.now());
             this.currentStroke.points.push({ x: touch.x, y: touch.y });
-            this.redrawAll();
-          } else if (event.type === TouchType.Up) {
+            // ★ 增量绘制实际触摸点
+            this.drawIncrementalSegment(touch.x, touch.y);
+            // ★ 增量绘制调试点（原始点）
+            if (this.showDebugPoints) {
+              this.drawDebugDot(touch.x, touch.y, this.actualPointColor);
+            }
+
+            // ★ 报点预测
+            if (this.predictionEnabled) {
+              try {
+                const predictedPoint = this.pointPredictor?.getPredictionPoint(event);
+                if (predictedPoint && predictedPoint.x !== undefined && predictedPoint.y !== undefined) {
+                  const px = predictedPoint.x as number;
+                  const py = predictedPoint.y as number;
+                  this.drawIncrementalSegment(px, py);
+                  this.hasPrediction = true;
+                  // 保存预测点
+                  this.currentStroke.predictedPoints.push({ x: px, y: py });
+                  // ★ 增量绘制调试点（预测点）
+                  if (this.showDebugPoints) {
+                    this.drawDebugDot(px, py, this.predictedPointColor);
+                  }
+                }
+              } catch (e) {
+                // 预测器不可用时静默忽略
+              }
+            }
+
+          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+            // ★ 计算帧率
+            if (this.touchTimestamps.length > 1) {
+              const totalMs = this.touchTimestamps[this.touchTimestamps.length - 1] - this.touchTimestamps[0];
+              const pointCount = this.touchTimestamps.length;
+              const fps = totalMs > 0 ? ((pointCount - 1) / (totalMs / 1000)).toFixed(1) : '0';
+              const durationSec = (totalMs / 1000).toFixed(2);
+              this.strokeFpsInfo = `✅ 点数: ${pointCount} | 时长: ${durationSec}s | 帧率: ${fps} Hz`;
+            }
+            this.touchTimestamps = [];
+
             if (this.currentStroke !== null && this.currentStroke.points.length > 1) {
               this.strokes.push(this.currentStroke);
             }
             this.currentStroke = null;
             this.isDrawing = false;
-            this.redrawAll();
+            // 抬笔后全量重绘，清理预测线段残留
+            if (this.hasPrediction) {
+              this.hasPrediction = false;
+              this.fullRedraw();
+            }
           }
         })
 
@@ -379,7 +476,6 @@ struct CanvasDrawPage {
 
           Blank()
 
-          // 花瓣数量调节（花瓣模式下显示）
           if (this.mode === 'petal') {
             Row({ space: 6 }) {
               Text('−')
@@ -418,9 +514,153 @@ struct CanvasDrawPage {
         }
         .width('100%')
 
+        // 报点预测开关
+        Row() {
+          Text('🔮 报点预测')
+            .fontSize(13)
+            .fontColor(this.predictionEnabled ? '#6366F1' : '#9CA3AF')
+
+          Toggle({ type: ToggleType.Switch, isOn: this.predictionEnabled })
+            .selectedColor('#6366F1')
+            .switchPointColor('#FFFFFF')
+            .onChange((isOn: boolean) => {
+              this.predictionEnabled = isOn;
+            })
+            .width(44)
+            .height(24)
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.SpaceBetween)
+        .padding({ top: 4, bottom: 4 })
+
+        // ★ 渲染模式切换（抬笔后用原始点还是预测点重绘）
+        Row({ space: 8 }) {
+          Text('🎨 重绘数据源')
+            .fontSize(13)
+            .fontColor('#6366F1')
+
+          Button(this.renderMode === 'actual' ? '✅ 原始点' : '原始点', { type: ButtonType.Normal })
+            .backgroundColor(this.renderMode === 'actual' ? '#2ECC71' : '#F3F4F6')
+            .fontColor(this.renderMode === 'actual' ? '#FFF' : '#666')
+            .fontSize(12).borderRadius(14).height(28)
+            .onClick(() => { this.renderMode = 'actual'; this.fullRedraw(); })
+
+          Button(this.renderMode === 'predicted' ? '✅ 预测点' : '预测点', { type: ButtonType.Normal })
+            .backgroundColor(this.renderMode === 'predicted' ? '#E74C3C' : '#F3F4F6')
+            .fontColor(this.renderMode === 'predicted' ? '#FFF' : '#666')
+            .fontSize(12).borderRadius(14).height(28)
+            .onClick(() => { this.renderMode = 'predicted'; this.fullRedraw(); })
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.Start)
+        .padding({ top: 0, bottom: 4 })
+
+        // ★ 调试点显示开关
+        Row() {
+          Text('📍 显示触摸点')
+            .fontSize(13)
+            .fontColor(this.showDebugPoints ? '#6366F1' : '#9CA3AF')
+
+          Toggle({ type: ToggleType.Switch, isOn: this.showDebugPoints })
+            .selectedColor('#6366F1')
+            .switchPointColor('#FFFFFF')
+            .onChange((isOn: boolean) => {
+              this.showDebugPoints = isOn;
+              this.fullRedraw();
+            })
+            .width(44)
+            .height(24)
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.SpaceBetween)
+        .padding({ top: 0, bottom: 4 })
+
+        // ★ 调试点过滤模式
+        if (this.showDebugPoints) {
+          Row({ space: 8 }) {
+            Button(this.debugPointMode === 'all' ? '✅ 全部' : '全部', { type: ButtonType.Normal })
+              .backgroundColor(this.debugPointMode === 'all' ? '#6366F1' : '#F3F4F6')
+              .fontColor(this.debugPointMode === 'all' ? '#FFF' : '#666')
+              .fontSize(12).borderRadius(14).height(28)
+              .onClick(() => { this.debugPointMode = 'all'; this.fullRedraw(); })
+
+            Button(this.debugPointMode === 'actual' ? '✅ 原始点' : '原始点', { type: ButtonType.Normal })
+              .backgroundColor(this.debugPointMode === 'actual' ? '#2ECC71' : '#F3F4F6')
+              .fontColor(this.debugPointMode === 'actual' ? '#FFF' : '#666')
+              .fontSize(12).borderRadius(14).height(28)
+              .onClick(() => { this.debugPointMode = 'actual'; this.fullRedraw(); })
+
+            Button(this.debugPointMode === 'predicted' ? '✅ 预测点' : '预测点', { type: ButtonType.Normal })
+              .backgroundColor(this.debugPointMode === 'predicted' ? '#E74C3C' : '#F3F4F6')
+              .fontColor(this.debugPointMode === 'predicted' ? '#FFF' : '#666')
+              .fontSize(12).borderRadius(14).height(28)
+              .onClick(() => { this.debugPointMode = 'predicted'; this.fullRedraw(); })
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Start)
+          .padding({ bottom: 4 })
+        }
+
+        // ★ 平滑算法开关
+        Row() {
+          Text('➰ 笔画平滑')
+            .fontSize(13)
+            .fontColor(this.smoothEnabled ? '#6366F1' : '#9CA3AF')
+
+          Toggle({ type: ToggleType.Switch, isOn: this.smoothEnabled })
+            .selectedColor('#6366F1')
+            .switchPointColor('#FFFFFF')
+            .onChange((isOn: boolean) => {
+              this.smoothEnabled = isOn;
+              this.fullRedraw();
+            })
+            .width(44)
+            .height(24)
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.SpaceBetween)
+        .padding({ top: 0, bottom: 4 })
+
+        // ★ 调试点颜色选择器
+        if (this.showDebugPoints) {
+          Row({ space: 10 }) {
+            Text('原始点')
+              .fontSize(12)
+              .fontColor('#9CA3AF')
+
+            ForEach(['#2ECC71', '#27AE60', '#00BCD4', '#3F51B5', '#FFEB3B'] as string[], (c: string) => {
+              Column()
+                .width(this.actualPointColor === c ? 22 : 18)
+                .height(this.actualPointColor === c ? 22 : 18)
+                .borderRadius(11)
+                .backgroundColor(c)
+                .border({ width: this.actualPointColor === c ? 2 : 0, color: '#333' })
+                .onClick(() => { this.actualPointColor = c; this.fullRedraw(); })
+            })
+
+            Text('|').fontSize(14).fontColor('#E0E0E0').margin({ left: 4, right: 4 })
+
+            Text('预测点')
+              .fontSize(12)
+              .fontColor('#9CA3AF')
+
+            ForEach(['#E74C3C', '#FF5722', '#FF9800', '#E91E63', '#9C27B0'] as string[], (c: string) => {
+              Column()
+                .width(this.predictedPointColor === c ? 22 : 18)
+                .height(this.predictedPointColor === c ? 22 : 18)
+                .borderRadius(11)
+                .backgroundColor(c)
+                .border({ width: this.predictedPointColor === c ? 2 : 0, color: '#333' })
+                .onClick(() => { this.predictedPointColor = c; this.fullRedraw(); })
+            })
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Start)
+          .padding({ bottom: 4 })
+        }
+
         // 画笔模式工具
         if (this.mode === 'draw') {
-          // 颜色选择
           Row({ space: 8 }) {
             Text('颜色')
               .fontSize(13)
@@ -451,7 +691,6 @@ struct CanvasDrawPage {
           .width('100%')
           .justifyContent(FlexAlign.Start)
 
-          // 线宽选择
           Row({ space: 10 }) {
             Text('粗细')
               .fontSize(13)
@@ -478,7 +717,6 @@ struct CanvasDrawPage {
 
             Blank()
 
-            // 撤销按钮
             Button('↩ 撤销', { type: ButtonType.Normal })
               .backgroundColor('#F3F4F6')
               .fontColor('#6B7280')
@@ -488,7 +726,8 @@ struct CanvasDrawPage {
               .onClick(() => {
                 if (this.strokes.length > 0) {
                   this.strokes.pop();
-                  this.redrawAll();
+                  // 撤销时需要全量重绘
+                  this.fullRedraw();
                 }
               })
           }
@@ -496,7 +735,6 @@ struct CanvasDrawPage {
           .justifyContent(FlexAlign.Start)
         }
 
-        // 花瓣模式按钮
         if (this.mode === 'petal') {
           Button('🌺 绘制花瓣', { type: ButtonType.Normal })
             .width('100%')
@@ -511,7 +749,7 @@ struct CanvasDrawPage {
             })
             .onClick(() => {
               this.petalDrawn = true;
-              this.redrawAll();
+              this.fullRedraw();
             })
         }
       }
